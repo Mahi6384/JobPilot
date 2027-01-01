@@ -5,7 +5,10 @@ const User = require("../models/userModel");
 const Job = require("../models/jobModel");
 const ScrapeQuery = require("../models/scrapeQueryModel");
 const { runOnDemandScrape } = require("../services/onDemandScraper");
-const { extractStructuredResume } = require("../utils/resumeParser");
+const {
+  extractStructuredResume,
+  extractPdfLinkAnnotations,
+} = require("../utils/resumeParser");
 const logger = require("../utils/logger");
 const pdf = require("pdf-parse");
 
@@ -365,24 +368,37 @@ const parseResume = async (req, res) => {
     }
 
     const data = await pdf(req.file.buffer);
-    const structured = extractStructuredResume(data.text);
+    const linkUrls = extractPdfLinkAnnotations(req.file.buffer);
+    const structured = extractStructuredResume(data.text, { linkUrls });
     try {
       const expCount = structured?.experienceEntries?.length || 0;
       const eduCount = structured?.educationEntries?.length || 0;
       logger.info(
-        `Resume parsed for user ${req.userId}: skills=${structured?.skills?.length || 0}, expEntries=${expCount}, eduEntries=${eduCount}`
+        `Resume parsed for user ${req.userId}: skills=${structured?.skills?.length || 0}, expEntries=${expCount}, eduEntries=${eduCount}, linkUrls=${linkUrls.length}`
       );
     } catch {
       // ignore logging failures
     }
 
     try {
-      await saveUserResumePdf(req.userId, req.file.buffer);
       const user = await User.findById(req.userId).select(
-        "skills yearsOfExperience linkedinUrl socials experienceEntries educationEntries resumeFileStored currentJobTitle currentCompany"
+        "skills yearsOfExperience location address linkedinUrl socials experienceEntries educationEntries resumeFileStored currentJobTitle currentCompany"
       );
 
-      const patch = { resumeFileStored: true };
+      // Persist PDF binary in MongoDB so Railway redeploys never wipe it.
+      const patch = {
+        resumeFileStored: true,
+        resumeFileData: req.file.buffer,
+        resumeFileMime: req.file.mimetype || "application/pdf",
+        resumeFileName: req.file.originalname || "resume.pdf",
+      };
+
+      // Best-effort local disk cache (non-fatal on ephemeral filesystems).
+      try {
+        await saveUserResumePdf(req.userId, req.file.buffer);
+      } catch (diskErr) {
+        logger.warn("Local resume disk cache skipped:", diskErr.message);
+      }
 
       const isBlankObject = (obj) => {
         if (!obj || typeof obj !== "object") return true;
@@ -421,6 +437,18 @@ const parseResume = async (req, res) => {
       }
       if (!user?.socials?.twitterUrl && structured?.socials?.twitterUrl) {
         patch["socials.twitterUrl"] = structured.socials.twitterUrl;
+      }
+      if (!user?.socials?.leetcodeUrl && structured?.socials?.leetcodeUrl) {
+        patch["socials.leetcodeUrl"] = structured.socials.leetcodeUrl;
+      }
+      if (!user?.location && structured?.location) {
+        patch.location = structured.location;
+      }
+      if (!user?.address?.city && structured?.address?.city) {
+        patch["address.city"] = structured.address.city;
+      }
+      if (!user?.address?.country && structured?.address?.country) {
+        patch["address.country"] = structured.address.country;
       }
 
       if (
@@ -531,6 +559,7 @@ function buildCanonicalAutofillProfile(user) {
       githubUrl: user.socials?.githubUrl || null,
       portfolioUrl: user.socials?.portfolioUrl || null,
       twitterUrl: user.socials?.twitterUrl || null,
+      leetcodeUrl: user.socials?.leetcodeUrl || null,
     },
 
     // Work eligibility
@@ -626,23 +655,45 @@ function getByPath(obj, path) {
   return cur;
 }
 
-/** Authenticated download of the PDF saved during parse-resume (for the extension). */
+/** Authenticated download of the PDF saved during parse-resume (MongoDB first, disk fallback). */
 const downloadResumeFile = async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select("resumeFileStored");
+    const user = await User.findById(req.userId).select(
+      "+resumeFileData resumeFileStored resumeFileMime resumeFileName"
+    );
     if (!user?.resumeFileStored) {
       return res.status(404).json({ success: false, message: "No resume file stored" });
     }
 
+    const safeFileName = String(user.resumeFileName || "resume.pdf").replace(
+      /["\r\n]/g,
+      ""
+    );
+    const mimeType = user.resumeFileMime || "application/pdf";
+
+    // Primary: serve durable binary from MongoDB (survives Railway restarts/redeploys).
+    if (user.resumeFileData && user.resumeFileData.length > 0) {
+      res.setHeader("Content-Type", mimeType);
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${safeFileName}"`
+      );
+      return res.send(user.resumeFileData);
+    }
+
+    // Legacy fallback: serve from local disk if uploaded before MongoDB storage.
     const fp = getUserResumePdfPath(req.userId);
     try {
       await fs.access(fp);
     } catch {
-      return res.status(404).json({ success: false, message: "Resume file missing on disk" });
+      return res.status(404).json({ success: false, message: "Resume file missing in storage" });
     }
 
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", 'attachment; filename="resume.pdf"');
+    res.setHeader("Content-Type", mimeType);
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeFileName}"`
+    );
     const stream = fsSync.createReadStream(fp);
     stream.on("error", () => {
       if (!res.headersSent) {

@@ -2,7 +2,12 @@
  * Environment variable validation
  */
 
-const requiredEnvVars = ["MONGODB_URI", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"];
+const requiredEnvVars = [
+  "MONGODB_URI",
+  "JWT_SECRET",
+  "GOOGLE_CLIENT_ID",
+  "GOOGLE_CLIENT_SECRET",
+];
 
 const validateEnv = () => {
   const missing = [];

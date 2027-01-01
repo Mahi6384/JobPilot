@@ -53,6 +53,9 @@ const userSchema = new mongoose.Schema(
     skills: [{ type: String }],
     resumeUrl: { type: String },
     resumeFileStored: { type: Boolean, default: false },
+    resumeFileData: { type: Buffer, select: false },
+    resumeFileMime: { type: String },
+    resumeFileName: { type: String },
     linkedinUrl: { type: String },
 
     // ── ATS Autofill Extended Profile (hybrid: user overrides + resume-derived) ──
@@ -60,6 +63,7 @@ const userSchema = new mongoose.Schema(
       githubUrl: { type: String },
       portfolioUrl: { type: String },
       twitterUrl: { type: String },
+      leetcodeUrl: { type: String },
     },
 
     address: {

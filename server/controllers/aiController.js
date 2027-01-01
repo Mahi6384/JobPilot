@@ -1,7 +1,5 @@
 const logger = require("../utils/logger");
 
-const FALLBACK_ANSWER = "Looking forward to discussing this in detail.";
-
 function compactText(s, max = 24000) {
   const t = String(s || "").replace(/\s+/g, " ").trim();
   if (!t) return "";
@@ -72,7 +70,7 @@ async function generateAnswer(req, res) {
       return res.status(501).json({
         success: false,
         message: `AI provider not supported: ${provider}`,
-        answer: FALLBACK_ANSWER,
+        answer: null,
       });
     }
 
@@ -82,10 +80,10 @@ async function generateAnswer(req, res) {
     const usingOpenRouterKey = !hasOpenAIKey && hasOpenRouterKey;
     const apiKey = process.env.OPENAI_API_KEY || process.env.OPENROUTER_API_KEY;
     if (!apiKey) {
-      return res.status(501).json({
+      return res.status(503).json({
         success: false,
         message: "OPENAI_API_KEY (or OPENROUTER_API_KEY) not configured",
-        answer: FALLBACK_ANSWER,
+        answer: null,
       });
     }
 
@@ -130,7 +128,14 @@ async function generateAnswer(req, res) {
       ],
     });
 
-    const answer = answerRaw || FALLBACK_ANSWER;
+    const answer = answerRaw || "";
+    if (!answer) {
+      return res.status(502).json({
+        success: false,
+        answer: null,
+        message: "AI returned an empty answer",
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -138,9 +143,9 @@ async function generateAnswer(req, res) {
     });
   } catch (e) {
     logger.error("AI generate-answer failed", e);
-    return res.status(200).json({
+    return res.status(502).json({
       success: false,
-      answer: FALLBACK_ANSWER,
+      answer: null,
       message: e?.message || "AI failed",
     });
   }

@@ -6,8 +6,15 @@ const logger = require("../utils/logger");
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
+const getJwtSecret = () => {
+  if (!process.env.JWT_SECRET) {
+    throw new Error("JWT_SECRET environment variable is required");
+  }
+  return process.env.JWT_SECRET;
+};
+
 const generateToken = (userId) => {
-  return jwt.sign({ userId }, process.env.JWT_SECRET || "your-secret-key", {
+  return jwt.sign({ userId }, getJwtSecret(), {
     expiresIn: "7d",
   });
 };
@@ -201,7 +208,8 @@ const googleAuthAccessToken = async (req, res) => {
     }
 
     const allowedAudience = process.env.GOOGLE_EXTENSION_CLIENT_ID;
-    if (allowedAudience && tokenInfo.audience !== allowedAudience) {
+    const tokenAudience = tokenInfo.audience || tokenInfo.aud || tokenInfo.azp;
+    if (allowedAudience && tokenAudience !== allowedAudience) {
       return res.status(401).json({ message: "Google token audience mismatch" });
     }
 

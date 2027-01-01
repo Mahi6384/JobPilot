@@ -62,14 +62,31 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
       const applyBtn = findButtonLike(["apply"]);
       if (applyBtn) {
         clickElement(applyBtn);
-        await delay(2500);
+        await delay(2000);
       }
+    }
+
+    // Handle Workday's "Autofill with Resume" / "Apply Manually" choice modal.
+    const modalHandled = await handleWorkdayEntryModal();
+    if (modalHandled) {
+      await delay(2000);
+    }
+
+    // Stop cleanly if Workday presents a Sign In / Create Account wall.
+    if (isWorkdayAuthWall()) {
+      log.info("Detected Workday Sign In / Create Account wall — stopping.");
+      return { success: false, skip: true, error: "requires_manual_login" };
     }
 
     let lastStage = null;
 
     for (let step = 0; step < MAX_STEPS; step++) {
       await delay(1200);
+
+      if (isWorkdayAuthWall()) {
+        log.info("Hit Workday auth wall mid-flow — stopping.");
+        return { success: false, skip: true, error: "requires_manual_login" };
+      }
 
       const stage = getWorkdayStageLabel();
       if (stage) log.info(`Stage: "${stage}" (step ${step + 1}/${MAX_STEPS})`);
@@ -109,6 +126,46 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
   function isInApplicationFlow() {
     // Workday applications almost always render the progress bar.
     return !!document.querySelector('[data-automation-id="progressBar"]');
+  }
+
+  function isWorkdayAuthWall() {
+    try {
+      const pw = document.querySelector('input[type="password"]');
+      if (pw && isVisible(pw)) return true;
+      const headings = Array.from(document.querySelectorAll("h1, h2, h3, [role='dialog'] h2"));
+      for (const h of headings) {
+        if (!isVisible(h)) continue;
+        const t = normalizeText(h.textContent || "");
+        if (t === "sign in" || t === "create account" || t.includes("sign in to your account")) {
+          return true;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
+  async function handleWorkdayEntryModal() {
+    try {
+      const preferResume = Boolean(_resumeAttachment?.base64);
+      const targets = preferResume
+        ? ["autofill with resume", "apply manually"]
+        : ["apply manually", "autofill with resume"];
+      for (const label of targets) {
+        const btn =
+          document.querySelector(`[data-automation-id="${label === "apply manually" ? "applyManually" : "autofillWithResume"}"]`) ||
+          findButtonLike([label]);
+        if (btn && isVisible(btn) && !isDisabled(btn)) {
+          log.info(`Entry modal: clicking "${label}"`);
+          clickElement(btn);
+          return true;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
   }
 
   function getWorkdayStageLabel() {
@@ -172,14 +229,21 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
       log.warn("fillWorkdayRadiosAndCheckboxes failed:", e?.message || String(e));
     }
 
-    // 1d) Workday dropdown/listbox selection (conservative)
+    // 1d) Workday dropdown/listbox selection (strict matching, no blind guesses)
     try {
       filled += await fillWorkdayListboxDropdowns(_resumeData);
     } catch (e) {
       log.warn("fillWorkdayListboxDropdowns failed:", e?.message || String(e));
     }
 
-    // 1e) Workday multi-entry sections (experience/education) — best effort
+    // 1d-2) Workday searchable prompt / multiselect widgets (country, state, school, phone code, etc.)
+    try {
+      filled += await fillWorkdaySearchablePrompts(_resumeData);
+    } catch (e) {
+      log.warn("fillWorkdaySearchablePrompts failed:", e?.message || String(e));
+    }
+
+    // 1e) Workday multi-entry sections (experience/education) — idempotent & row-scoped
     try {
       filled += await fillWorkdayExperienceEntries(_resumeData);
     } catch (e) {
@@ -203,16 +267,7 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
       }
     }
 
-    // 3) Generic fallback: run shared filler on any plain inputs/selects
-    try {
-      if (typeof fillAllFields === "function") {
-        filled += fillAllFields(document.documentElement, _resumeData);
-      }
-    } catch (e) {
-      log.warn("fillAllFields failed:", e?.message || String(e));
-    }
-
-    // 3b) AI fallback for unknown long-answer questions (never overwrites).
+    // 3) AI fallback for unknown long-answer questions BEFORE generic filler (never overwrites).
     try {
       if (typeof fillLongAnswerWithAI === "function") {
         const candidates = Array.from(
@@ -242,6 +297,17 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
       log.warn("AI long-answer fill failed:", e?.message || String(e));
     }
 
+    // 3b) Generic fallback: run shared filler on plain inputs/selects only (skip long answers).
+    try {
+      if (typeof fillAllFields === "function") {
+        filled += fillAllFields(document.documentElement, _resumeData, undefined, {
+          skipLongAnswers: true,
+        });
+      }
+    } catch (e) {
+      log.warn("fillAllFields failed:", e?.message || String(e));
+    }
+
     // 4) Nudge after fill (React-controlled inputs / validations)
     try {
       if (typeof nudgeFormAfterFill === "function") {
@@ -254,57 +320,88 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
     return filled;
   }
 
+  function pad2(v) {
+    if (v == null || v === "") return "";
+    const n = parseInt(String(v), 10);
+    if (!Number.isFinite(n)) return String(v);
+    return String(n).padStart(2, "0");
+  }
+
+  function findRowContainer(el, prefix) {
+    if (!el) return null;
+    try {
+      return (
+        el.closest(`[data-automation-id^="${prefix}"]`) ||
+        el.closest('[data-automation-id^="workExperience-"]') ||
+        el.closest('[data-automation-id^="education-"]') ||
+        el.closest("fieldset") ||
+        el.closest("section") ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  }
+
   async function fillWorkdayExperienceEntries(resumeData) {
     const entries = resumeData?.experience?.entries || [];
     if (!Array.isArray(entries) || entries.length === 0) return 0;
 
-    // Find an “Add Work Experience” style button (Workday varies widely).
+    // Never fall back to a generic global [data-automation-id*="add-button"].
     const addBtn =
       findWorkdayAddButton(["work experience", "experience"]) ||
       queryButtonByText(["add", "work experience"]) ||
-      queryButtonByText(["add", "experience"]) ||
       document.querySelector(
         'button[aria-label*="add work experience" i], button[aria-label*="add experience" i]'
       ) ||
-      document.querySelector('[data-automation-id*="add-button" i]') ||
       null;
-    if (!addBtn || !isVisible(addBtn) || isDisabled(addBtn)) return 0;
 
-    // Fill at most 2 entries in first pass for safety
-    const max = Math.min(entries.length, 2);
+    // Count existing experience rows so re-clicking Autofill does not duplicate rows.
+    const countExistingRows = () =>
+      Math.max(
+        queryAllByWorkdayWrapperNeedle("jobTitle", "input").length,
+        queryAllByAutomationNeedle("jobTitle", "input").length
+      );
+
+    // Fill at most 3 entries for safety (Acowale, Qureal AI, YouEkko).
+    const max = Math.min(entries.length, 3);
+    let existing = countExistingRows();
+    if (!addBtn && existing === 0) return 0;
+
     let filled = 0;
 
     for (let i = 0; i < max; i++) {
-      clickElement(addBtn);
-      await delay(1200);
+      if (i >= existing) {
+        if (!addBtn || !isVisible(addBtn) || isDisabled(addBtn)) break;
+        clickElement(addBtn);
+        await delay(1200);
+        existing = countExistingRows();
+      }
 
       const e = entries[i] || {};
 
-      // Prefer automation needles, but fall back to label-based targeting.
-      // Workday often repeats the same automation-id per row; use i-th match (TESTREPO style).
       const titleEl =
         queryAllByWorkdayWrapperNeedle("jobTitle", "input")[i] ||
         queryAllByAutomationNeedle("jobTitle", "input")[i] ||
-        queryAllByWorkdayWrapperNeedle("jobTitle", "input").slice(-1)[0] ||
-        queryAllByAutomationNeedle("jobTitle", "input").slice(-1)[0] ||
-        queryByAutomationNeedle("jobTitle", "input");
+        null;
       const companyEl =
         queryAllByWorkdayWrapperNeedle("companyName", "input")[i] ||
         queryAllByAutomationNeedle("companyName", "input")[i] ||
-        queryAllByWorkdayWrapperNeedle("companyName", "input").slice(-1)[0] ||
-        queryAllByAutomationNeedle("companyName", "input").slice(-1)[0] ||
-        queryByAutomationNeedle("companyName", "input");
+        null;
+      const locEl =
+        queryAllByWorkdayWrapperNeedle("location", "input")[i] ||
+        queryAllByAutomationNeedle("location", "input")[i] ||
+        null;
 
       filled += fillIfEmpty(titleEl, e.title);
       filled += fillIfEmpty(companyEl, e.company);
+      if (e.location) filled += fillIfEmpty(locEl, e.location);
 
-      // Workday "I currently work here" checkbox is often required to unlock end date fields.
+      // Workday "I currently work here" checkbox unlocks/hides end date fields.
       if (e.isCurrent) {
         const curCb =
           queryAllByWorkdayWrapperNeedle("currentlyWorkHere", "input[type='checkbox']")[i] ||
-          queryAllByWorkdayWrapperNeedle("current", "input[type='checkbox']")[i] ||
           queryAllByAutomationNeedle("currentlyWorkHere", "input[type='checkbox']")[i] ||
-          queryByAutomationNeedle("currentlyWorkHere", "input[type='checkbox']") ||
           null;
         if (curCb && !curCb.checked) {
           try {
@@ -316,35 +413,26 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
         }
       }
 
-      filled += fillWorkdayEntryByLabels({
-        title: e.title,
-        company: e.company,
-        description: e.description,
-        startMonth: e.startMonth,
-        startYear: e.startYear,
-        endMonth: e.endMonth,
-        endYear: e.endYear,
-        isCurrent: e.isCurrent,
-      });
+      // Scope label-based fallback strictly to this row container.
+      const rowRoot = findRowContainer(titleEl || companyEl, "workExperience-");
+      if (rowRoot) {
+        filled += fillWorkdayEntryByLabels(e, rowRoot);
+      }
 
-      // Dates: some Workday layouts use dateSectionMonth/year needles (like Autofill-Jobs)
+      // Dates: zero-pad months (e.g. "08" instead of "8") for Workday dateSection inputs.
       if (e.startMonth) {
         filled += fillIfEmpty(
           queryAllByWorkdayWrapperNeedle("startDate-dateSectionMonth", "input")[i] ||
             queryAllByAutomationNeedle("startDate-dateSectionMonth", "input")[i] ||
-            queryAllByWorkdayWrapperNeedle("startDate-dateSectionMonth", "input").slice(-1)[0] ||
-            queryAllByAutomationNeedle("startDate-dateSectionMonth", "input").slice(-1)[0] ||
-            queryByAutomationNeedle("startDate-dateSectionMonth", "input"),
-          String(e.startMonth)
+            null,
+          pad2(e.startMonth)
         );
       }
       if (e.startYear) {
         filled += fillIfEmpty(
           queryAllByWorkdayWrapperNeedle("startDate-dateSectionYear", "input")[i] ||
             queryAllByAutomationNeedle("startDate-dateSectionYear", "input")[i] ||
-            queryAllByWorkdayWrapperNeedle("startDate-dateSectionYear", "input").slice(-1)[0] ||
-            queryAllByAutomationNeedle("startDate-dateSectionYear", "input").slice(-1)[0] ||
-            queryByAutomationNeedle("startDate-dateSectionYear", "input"),
+            null,
           String(e.startYear)
         );
       }
@@ -352,19 +440,15 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
         filled += fillIfEmpty(
           queryAllByWorkdayWrapperNeedle("endDate-dateSectionMonth", "input")[i] ||
             queryAllByAutomationNeedle("endDate-dateSectionMonth", "input")[i] ||
-            queryAllByWorkdayWrapperNeedle("endDate-dateSectionMonth", "input").slice(-1)[0] ||
-            queryAllByAutomationNeedle("endDate-dateSectionMonth", "input").slice(-1)[0] ||
-            queryByAutomationNeedle("endDate-dateSectionMonth", "input"),
-          String(e.endMonth)
+            null,
+          pad2(e.endMonth)
         );
       }
       if (!e.isCurrent && e.endYear) {
         filled += fillIfEmpty(
           queryAllByWorkdayWrapperNeedle("endDate-dateSectionYear", "input")[i] ||
             queryAllByAutomationNeedle("endDate-dateSectionYear", "input")[i] ||
-            queryAllByWorkdayWrapperNeedle("endDate-dateSectionYear", "input").slice(-1)[0] ||
-            queryAllByAutomationNeedle("endDate-dateSectionYear", "input").slice(-1)[0] ||
-            queryByAutomationNeedle("endDate-dateSectionYear", "input"),
+            null,
           String(e.endYear)
         );
       }
@@ -372,20 +456,17 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
         filled += fillIfEmpty(
           queryAllByWorkdayWrapperNeedle("roleDescription", "textarea")[i] ||
             queryAllByAutomationNeedle("roleDescription", "textarea")[i] ||
-            queryAllByWorkdayWrapperNeedle("roleDescription", "textarea").slice(-1)[0] ||
-            queryAllByAutomationNeedle("roleDescription", "textarea").slice(-1)[0] ||
-            queryByAutomationNeedle("roleDescription", "textarea"),
+            null,
           String(e.description)
         );
       }
 
-      await delay(500);
-      if (typeof nudgeFormAfterFill === "function") {
+      await delay(400);
+      if (rowRoot && typeof nudgeFormAfterFill === "function") {
         try {
-          nudgeFormAfterFill(document.documentElement, globalThis.PanelKernel);
+          nudgeFormAfterFill(rowRoot, globalThis.PanelKernel);
         } catch {}
       }
-      await delay(500);
     }
 
     return filled;
@@ -393,67 +474,67 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
 
   async function fillWorkdayEducationEntries(resumeData) {
     const entries = resumeData?.education || resumeData?.educationEntries || [];
-    // Canonical: resumeData.educationEntries is array; allow fallback for earlier shapes
     const edus = Array.isArray(entries) ? entries : [];
     if (edus.length === 0) return 0;
 
-    // Look for Add Education button
+    // Never fall back to a generic global [data-automation-id*="add-button"].
     const addBtn =
       findWorkdayAddButton(["education"]) ||
       queryButtonByText(["add", "education"]) ||
       document.querySelector('button[aria-label*="add education" i]') ||
-      document.querySelector('[data-automation-id*="add-button" i]') ||
       null;
-    if (!addBtn || !isVisible(addBtn) || isDisabled(addBtn)) return 0;
 
-    const max = Math.min(edus.length, 1);
+    const countExistingRows = () =>
+      Math.max(
+        queryAllByWorkdayWrapperNeedle("schoolName", "input").length,
+        queryAllByAutomationNeedle("schoolName", "input").length,
+        queryAllByWorkdayWrapperNeedle("degree", "input").length
+      );
+
+    const max = Math.min(edus.length, 2);
+    let existing = countExistingRows();
+    if (!addBtn && existing === 0) return 0;
+
     let filled = 0;
 
     for (let i = 0; i < max; i++) {
-      clickElement(addBtn);
-      await delay(1200);
+      if (i >= existing) {
+        if (!addBtn || !isVisible(addBtn) || isDisabled(addBtn)) break;
+        clickElement(addBtn);
+        await delay(1200);
+        existing = countExistingRows();
+      }
+
       const e = edus[i] || {};
+      const schoolVal = typeof e === "string" ? e : e.school;
 
       const schoolEl =
         queryAllByWorkdayWrapperNeedle("schoolName", "input")[i] ||
         queryAllByAutomationNeedle("schoolName", "input")[i] ||
-        queryAllByWorkdayWrapperNeedle("schoolName", "input").slice(-1)[0] ||
-        queryAllByAutomationNeedle("schoolName", "input").slice(-1)[0] ||
-        queryByAutomationNeedle("schoolName", "input");
+        null;
       const degreeEl =
         queryAllByWorkdayWrapperNeedle("degree", "input")[i] ||
         queryAllByAutomationNeedle("degree", "input")[i] ||
-        queryAllByWorkdayWrapperNeedle("degree", "input").slice(-1)[0] ||
-        queryAllByAutomationNeedle("degree", "input").slice(-1)[0] ||
-        queryByAutomationNeedle("degree", "input");
+        null;
       const fieldEl =
         queryAllByWorkdayWrapperNeedle("fieldOfStudy", "input")[i] ||
         queryAllByAutomationNeedle("fieldOfStudy", "input")[i] ||
-        queryAllByWorkdayWrapperNeedle("fieldOfStudy", "input").slice(-1)[0] ||
-        queryAllByAutomationNeedle("fieldOfStudy", "input").slice(-1)[0] ||
-        queryByAutomationNeedle("fieldOfStudy", "input");
+        null;
       const gpaEl =
         queryAllByWorkdayWrapperNeedle("gradeAverage", "input")[i] ||
         queryAllByAutomationNeedle("gradeAverage", "input")[i] ||
-        queryAllByWorkdayWrapperNeedle("gradeAverage", "input").slice(-1)[0] ||
-        queryAllByAutomationNeedle("gradeAverage", "input").slice(-1)[0] ||
-        queryByAutomationNeedle("gradeAverage", "input");
+        null;
 
-      filled += fillIfEmpty(schoolEl, e.school || e);
-      filled += fillIfEmpty(degreeEl, e.degree);
-      filled += fillIfEmpty(fieldEl, e.fieldOfStudy);
-      if (e.gpa) filled += fillIfEmpty(gpaEl, e.gpa);
+      if (schoolVal) filled += fillIfEmpty(schoolEl, String(schoolVal));
+      if (e.degree) filled += fillIfEmpty(degreeEl, String(e.degree));
+      if (e.fieldOfStudy) filled += fillIfEmpty(fieldEl, String(e.fieldOfStudy));
+      if (e.gpa) filled += fillIfEmpty(gpaEl, String(e.gpa));
 
-      filled += fillWorkdayEducationByLabels({
-        school: e.school,
-        degree: e.degree,
-        fieldOfStudy: e.fieldOfStudy,
-        gpa: e.gpa,
-        startMonth: e.startMonth,
-        startYear: e.startYear,
-        endMonth: e.endMonth,
-        endYear: e.endYear,
-      });
+      // Scope label-based fallback strictly to this education row container.
+      const rowRoot = findRowContainer(schoolEl || degreeEl, "education-");
+      if (rowRoot && typeof e === "object") {
+        filled += fillWorkdayEducationByLabels(e, rowRoot);
+      }
     }
 
     return filled;
@@ -595,11 +676,10 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
     }
   }
 
-  function fillWorkdayEntryByLabels(e) {
+  function fillWorkdayEntryByLabels(e, rowRoot) {
     try {
-      if (!e || typeof e !== "object") return 0;
-      const root = document.documentElement;
-      const fields = Array.from(root.querySelectorAll("input, textarea")).filter(
+      if (!e || typeof e !== "object" || !rowRoot) return 0;
+      const fields = Array.from(rowRoot.querySelectorAll("input, textarea")).filter(
         (el) =>
           isVisible(el) &&
           !isDisabled(el) &&
@@ -633,16 +713,19 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
         }
         if (
           e.description &&
-          (label.includes("description") || label.includes("responsibil") || label.includes("summary") || label.includes("role"))
+          (label.includes("role description") ||
+            label.includes("job description") ||
+            label.includes("description") ||
+            label.includes("responsibil") ||
+            label.includes("summary"))
         ) {
           setNativeValueSafe(el, String(e.description));
           filled++;
           continue;
         }
 
-        // Date fields: keep very conservative; only fill if label clearly says month/year.
         if (e.startMonth && label.includes("start") && label.includes("month")) {
-          setNativeValueSafe(el, String(e.startMonth));
+          setNativeValueSafe(el, pad2(e.startMonth));
           filled++;
           continue;
         }
@@ -652,7 +735,7 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
           continue;
         }
         if (!e.isCurrent && e.endMonth && label.includes("end") && label.includes("month")) {
-          setNativeValueSafe(el, String(e.endMonth));
+          setNativeValueSafe(el, pad2(e.endMonth));
           filled++;
           continue;
         }
@@ -669,11 +752,10 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
     }
   }
 
-  function fillWorkdayEducationByLabels(ed) {
+  function fillWorkdayEducationByLabels(ed, rowRoot) {
     try {
-      if (!ed || typeof ed !== "object") return 0;
-      const root = document.documentElement;
-      const fields = Array.from(root.querySelectorAll("input, textarea")).filter(
+      if (!ed || typeof ed !== "object" || !rowRoot) return 0;
+      const fields = Array.from(rowRoot.querySelectorAll("input, textarea")).filter(
         (el) =>
           isVisible(el) &&
           !isDisabled(el) &&
@@ -772,6 +854,142 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
     return null;
   }
 
+  function findBestOption(options, desired) {
+    const desiredLower = normalizeText(desired);
+    if (!desiredLower) return null;
+
+    // 1) Exact match
+    for (const opt of options) {
+      const tx = normalizeText(opt.textContent || opt.getAttribute("aria-label") || "");
+      if (tx === desiredLower) return opt;
+    }
+
+    // 2) Whole-word / boundary match (prevents "no" matching "no longer authorized")
+    const esc = desiredLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wordRe = new RegExp(`(?:^|[^a-z0-9])${esc}(?:$|[^a-z0-9])`, "i");
+    for (const opt of options) {
+      const tx = normalizeText(opt.textContent || opt.getAttribute("aria-label") || "");
+      if (tx && wordRe.test(tx)) return opt;
+    }
+
+    // 3) "Prefer not to say" variants
+    if (desiredLower.includes("prefer")) {
+      return (
+        options.find((o) => {
+          const tx = normalizeText(o.textContent || "");
+          return tx.includes("prefer not") || tx.includes("decline to");
+        }) || null
+      );
+    }
+
+    return null;
+  }
+
+  function splitPhoneNumber(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return { countryCode: "", localNumber: "" };
+    const m = s.match(/^(\+\d{1,3})[\s.-]*(.+)$/);
+    if (m) {
+      const localDigits = m[2].replace(/[^\d]/g, "");
+      return { countryCode: m[1], localNumber: localDigits || m[2].trim() };
+    }
+    return { countryCode: "", localNumber: s.replace(/[^\d]/g, "") || s };
+  }
+
+  function deriveAddressParts(resumeData) {
+    const locParts = String(resumeData?.location || "")
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    return {
+      line1: resumeData?.address?.line1 ? String(resumeData.address.line1) : "",
+      line2: resumeData?.address?.line2 ? String(resumeData.address.line2) : "",
+      city:
+        resumeData?.address?.city || locParts[0] || "",
+      region: resumeData?.address?.region ? String(resumeData.address.region) : "",
+      country:
+        resumeData?.address?.country ||
+        (locParts.length > 1 ? locParts[locParts.length - 1] : ""),
+      postalCode: resumeData?.address?.postalCode
+        ? String(resumeData.address.postalCode)
+        : "",
+    };
+  }
+
+  async function fillWorkdaySearchablePrompts(resumeData) {
+    const searchBoxes = Array.from(
+      document.querySelectorAll(
+        'input[data-automation-id="searchBox"], [data-automation-id="multiSelectContainer"] input'
+      )
+    ).filter((el) => isVisible(el) && !isDisabled(el));
+
+    if (searchBoxes.length === 0) return 0;
+
+    const addr = deriveAddressParts(resumeData);
+    const phone = splitPhoneNumber(resumeData?.phone);
+
+    const valueForLabel = (label, input) => {
+      const t = normalizeText(label);
+      const containerAid = normalizeText(
+        input.closest("[data-automation-id]")?.getAttribute("data-automation-id") || ""
+      );
+      const merged = `${t} ${containerAid}`;
+
+      if (merged.includes("countryphonecode") || merged.includes("phone code")) {
+        return phone.countryCode === "+91" ? "India (+91)" : phone.countryCode || "";
+      }
+      if (merged.includes("country")) return addr.country;
+      if (merged.includes("state") || merged.includes("region") || merged.includes("province")) {
+        return addr.region;
+      }
+      if (merged.includes("school") || merged.includes("university")) {
+        return resumeData?.education?.[0]?.school || "";
+      }
+      if (merged.includes("field of study") || merged.includes("major")) {
+        return resumeData?.education?.[0]?.fieldOfStudy || "";
+      }
+      return "";
+    };
+
+    let filled = 0;
+
+    for (const input of searchBoxes) {
+      const wrapper = input.closest('[data-automation-id="multiSelectContainer"]') || input.parentElement;
+      // Skip if a chip/selection is already present.
+      if (wrapper?.querySelector('[data-automation-id="selectedItem"]')) continue;
+      if (String(input.value || "").trim()) continue;
+
+      const label = getFieldLikeLabel(input);
+      const desired = valueForLabel(label, input);
+      if (!desired) continue;
+
+      try {
+        input.focus();
+        clickElement(input);
+        setNativeValueSafe(input, desired);
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        input.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+        await delay(700);
+
+        const options = Array.from(
+          document.querySelectorAll('[data-automation-id="promptOption"], [role="option"]')
+        ).filter((o) => isVisible(o));
+        const picked = findBestOption(options, desired);
+        if (picked) {
+          clickElement(picked);
+          filled++;
+          await delay(350);
+        } else {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        }
+      } catch {
+        /* ignore widget errors */
+      }
+    }
+
+    return filled;
+  }
+
   async function fillWorkdayListboxDropdowns(resumeData) {
     // Workday commonly renders dropdown triggers as <button> with aria-haspopup="listbox"
     // and a listbox as <ul role="listbox"> after clicking.
@@ -783,40 +1001,37 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
 
     if (triggers.length === 0) return 0;
 
-    // Very conservative: only attempt dropdowns we can map to known values.
-    // If we don’t know what to select, skip.
-    const desiredByLabel = (label) => {
+    const addr = deriveAddressParts(resumeData);
+    const phone = splitPhoneNumber(resumeData?.phone);
+    const eeo = resumeData?.eeo || {};
+    const we = resumeData?.workEligibility || {};
+
+    // Strictly use configured profile values — never guess legal/eligibility answers.
+    const desiredByLabel = (label, trig) => {
       const t = normalizeText(label);
-      if (!t) return null;
+      const aid = normalizeText(trig?.getAttribute?.("data-automation-id") || "");
+      const merged = `${t} ${aid}`;
+      if (!merged) return null;
 
-      // Workday “Application Questions” (like your screenshot) — safe defaults.
-      // Keep conservative: only answer when the question is clear.
-      const yes = "yes";
-      const no = "no";
+      if (merged.includes("countryphonecode") || merged.includes("country phone code")) {
+        return phone.countryCode === "+91" ? "India (+91)" : phone.countryCode || null;
+      }
+      if (merged.includes("relocat")) return we.willingToRelocate || null;
+      if (merged.includes("authorized to work") || (merged.includes("authorized") && merged.includes("country")))
+        return we.authorizedToWork || null;
+      if (merged.includes("sponsor") || merged.includes("visa") || merged.includes("immigration"))
+        return we.needsSponsorship || null;
+      if (merged.includes("country") && !merged.includes("phone")) return addr.country || null;
+      if (merged.includes("state") || merged.includes("province") || merged.includes("region"))
+        return addr.region || null;
 
-      if (t.includes("relocat")) return resumeData?.workEligibility?.willingToRelocate || yes;
-      if (t.includes("authorized to work") || (t.includes("authorized") && t.includes("country")))
-        return resumeData?.workEligibility?.authorizedToWork || yes;
-      if (t.includes("sponsor") || t.includes("visa") || t.includes("immigration"))
-        return resumeData?.workEligibility?.needsSponsorship || no;
-      if (t.includes("non-compete") || t.includes("noncompete") || t.includes("non solicitation"))
-        return no;
-      if (t.includes("government") && (t.includes("employee") || t.includes("employ")))
-        return no;
-      if (t.includes("workday system") || (t.includes("workday") && t.includes("current job")))
-        return no;
-
-      // If user has explicit demographic values, those may be in resumeData;
-      // otherwise, we prefer not to say.
-      const preferNot = "prefer not to say";
-
-      if (t.includes("gender")) return resumeData?.gender || preferNot;
+      // EEO: read canonical nested resumeData.eeo.* (with flat fallback).
+      if (t.includes("gender")) return eeo.gender || resumeData?.gender || null;
       if (t.includes("race") || t.includes("ethnicity"))
-        return resumeData?.race || preferNot;
-      if (t.includes("veteran")) return resumeData?.veteranStatus || preferNot;
-      if (t.includes("disability")) return resumeData?.disabilityStatus || preferNot;
+        return eeo.raceEthnicity || resumeData?.race || null;
+      if (t.includes("veteran")) return eeo.veteranStatus || resumeData?.veteranStatus || null;
+      if (t.includes("disability")) return eeo.disabilityStatus || resumeData?.disabilityStatus || null;
 
-      // Location selectors (country/state) are too risky without structured data.
       return null;
     };
 
@@ -831,7 +1046,7 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
         trig.getAttribute("aria-label") ||
         "";
 
-      const desired = desiredByLabel(label);
+      const desired = desiredByLabel(label, trig);
       if (!desired) continue;
 
       // Skip if trigger already has a chosen value
@@ -853,26 +1068,7 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
       ).filter((o) => isVisible(o));
       if (options.length === 0) continue;
 
-      const desiredLower = normalizeText(desired);
-      let picked = null;
-      for (const opt of options) {
-        const tx = normalizeText(opt.textContent || opt.getAttribute("aria-label") || "");
-        if (!tx) continue;
-        if (tx === desiredLower || tx.includes(desiredLower) || desiredLower.includes(tx)) {
-          picked = opt;
-          break;
-        }
-      }
-
-      if (!picked) {
-        // Prefer not to say might be slightly different text
-        if (desiredLower.includes("prefer")) {
-          picked =
-            options.find((o) =>
-              normalizeText(o.textContent || "").includes("prefer not")
-            ) || null;
-        }
-      }
+      const picked = findBestOption(options, desired);
 
       if (picked) {
         clickElement(picked);
@@ -895,25 +1091,35 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
   function fillByWorkdayIdName(resumeData) {
     const fullName = String(resumeData?.name || "").trim();
     const parts = fullName.split(/\s+/).filter(Boolean);
-    const firstName = parts[0] || "";
-    const lastName = parts.length > 1 ? parts[parts.length - 1] : "";
+    const firstName = resumeData?.firstName || parts[0] || "";
+    const lastName =
+      resumeData?.lastName || (parts.length > 1 ? parts[parts.length - 1] : "");
+    const phone = splitPhoneNumber(resumeData?.phone);
+    const addr = deriveAddressParts(resumeData);
 
     const pairs = [
-      // Legal name
       ["name--legalName--firstName", firstName],
       ["name--legalName--lastName", lastName],
-      // Workday sometimes uses name attributes instead
       ["legalName--firstName", firstName],
       ["legalName--lastName", lastName],
 
-      // Phone
-      ["phoneNumber--phoneNumber", resumeData?.phone ? String(resumeData.phone) : ""],
-      ["phoneNumber", resumeData?.phone ? String(resumeData.phone) : ""],
+      // Phone (local number without country code prefix)
+      ["phoneNumber--phoneNumber", phone.localNumber],
+      ["phoneNumber", phone.localNumber],
 
-      // Location fields (we only have a single string today; fill city-like fields)
-      ["address--city", resumeData?.location ? String(resumeData.location) : ""],
-      ["city", resumeData?.location ? String(resumeData.location) : ""],
-      // Postal code + address line are left blank unless user has structured data later
+      // Structured address fields
+      ["address--addressLine1", addr.line1],
+      ["address--addressLine2", addr.line2],
+      ["address--city", addr.city],
+      ["city", addr.city],
+      ["address--postalCode", addr.postalCode],
+      ["postalCode", addr.postalCode],
+
+      // Email & socials
+      ["emailAddress", resumeData?.email ? String(resumeData.email) : ""],
+      ["linkedin", resumeData?.linkedinUrl ? String(resumeData.linkedinUrl) : ""],
+      ["github", resumeData?.socials?.githubUrl ? String(resumeData.socials.githubUrl) : ""],
+      ["website", resumeData?.socials?.portfolioUrl ? String(resumeData.socials.portfolioUrl) : ""],
     ];
 
     let filled = 0;
@@ -925,7 +1131,6 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
       if (!el) continue;
       if (!isVisible(el)) continue;
       if (String(el.value || "").trim()) continue;
-      // Avoid country code inputs
       if (String(el.id || "").toLowerCase().includes("countryphonecode")) continue;
       if (String(el.name || "").toLowerCase().includes("countryphonecode")) continue;
       setNativeValueSafe(el, value);
@@ -934,8 +1139,9 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
     return filled;
   }
 
-  function fillWorkdayRadiosAndCheckboxes(ctx) {
+  function fillWorkdayRadiosAndCheckboxes() {
     const root = document.documentElement;
+    const we = _resumeData?.workEligibility || {};
 
     // Group radios by name
     const radios = Array.from(root.querySelectorAll("input[type='radio']"));
@@ -949,27 +1155,24 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
 
     let filled = 0;
 
-    for (const [name, group] of groups.entries()) {
+    for (const [, group] of groups.entries()) {
       if (group.some((r) => r.checked)) continue;
 
-      // Try to understand question text
-      const any = group[0];
-      const question = normalizeText(getNearbyQuestionText(any));
+      const question = normalizeText(getNearbyQuestionText(group[0]));
+      if (!question) continue;
 
-      // Conservative defaults:
-      // - previous worker / previously employed => No
-      // - otherwise: if options have Yes/No labels pick "No" if present else first visible
-      let pick = null;
-      if (question.includes("previous") && question.includes("work")) {
-        pick = pickRadioByLabel(group, "no") || pickRadioByLabel(group, "false");
-      }
-      if (!pick) {
-        pick = pickRadioByLabel(group, "no") || pickRadioByLabel(group, "yes");
-      }
-      if (!pick) {
-        pick = group.find((r) => isVisible(getRadioClickTarget(r)) && !isDisabled(r)) || null;
+      // Only answer radio groups when backed by explicit profile data — never guess!
+      let desired = null;
+      if (question.includes("authorized to work") || (question.includes("legally") && question.includes("work"))) {
+        desired = we.authorizedToWork || null;
+      } else if (question.includes("sponsor") || question.includes("visa")) {
+        desired = we.needsSponsorship || null;
+      } else if (question.includes("relocat")) {
+        desired = we.willingToRelocate || null;
       }
 
+      if (!desired) continue;
+      const pick = pickRadioByLabel(group, desired);
       if (pick) {
         const target = getRadioClickTarget(pick);
         clickElement(target);
@@ -981,29 +1184,7 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
       }
     }
 
-    // Avoid clicking marketing / sms opt-in checkboxes (like phone-sms-opt-in)
-    const cbs = Array.from(root.querySelectorAll("input[type='checkbox']"));
-    for (const cb of cbs) {
-      if (!isVisible(cb) || isDisabled(cb)) continue;
-      if (cb.checked) continue;
-      const aid = normalizeText(cb.getAttribute("data-automation-id") || "");
-      const label = normalizeText(getFieldLikeLabel(cb));
-      if (aid.includes("sms-opt-in") || label.includes("sms")) continue;
-      // Only auto-check if the label suggests acknowledgement/consent/terms and it is required-ish.
-      if (
-        label.includes("agree") ||
-        label.includes("acknowledge") ||
-        label.includes("consent") ||
-        label.includes("terms")
-      ) {
-        clickElement(cb);
-        try {
-          cb.dispatchEvent(new Event("change", { bubbles: true }));
-        } catch {}
-        filled++;
-      }
-    }
-
+    // Never auto-check marketing, SMS opt-in, or unreviewed consent/legal boxes.
     return filled;
   }
 
@@ -1116,16 +1297,29 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
   function buildBasicAutofillMap(resumeData) {
     const name = resumeData?.name ? String(resumeData.name).trim() : "";
     const nameParts = name.split(/\s+/).filter(Boolean);
-    const firstName = nameParts[0] || "";
-    const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] : "";
+    const firstName = resumeData?.firstName || nameParts[0] || "";
+    const lastName =
+      resumeData?.lastName ||
+      (nameParts.length > 1 ? nameParts[nameParts.length - 1] : "");
+    const phone = splitPhoneNumber(resumeData?.phone);
+    const addr = deriveAddressParts(resumeData);
 
     return {
-      firstName: firstName,
-      lastName: lastName,
+      firstName,
+      lastName,
       email: resumeData?.email ? String(resumeData.email) : "",
-      phoneNumber: resumeData?.phone ? String(resumeData.phone) : "",
-      city: resumeData?.location ? String(resumeData.location) : "",
+      phoneNumber: phone.localNumber,
+      addressLine1: addr.line1,
+      addressLine2: addr.line2,
+      city: addr.city,
+      postalCode: addr.postalCode,
       linkedin: resumeData?.linkedinUrl ? String(resumeData.linkedinUrl) : "",
+      github: resumeData?.socials?.githubUrl
+        ? String(resumeData.socials.githubUrl)
+        : "",
+      website: resumeData?.socials?.portfolioUrl
+        ? String(resumeData.socials.portfolioUrl)
+        : "",
     };
   }
 
@@ -1282,6 +1476,82 @@ if (!globalThis.__JOBPILOT_WD_INIT__) {
           reject(e);
         });
     });
+  }
+
+  // ── P3: Floating one-tap Autofill pill (mobile extension browsers + desktop) ──
+  function mountWorkdayFloatingButton() {
+    if (window !== window.top) return;
+    if (document.getElementById("jobpilot-wd-fab")) return;
+    if (!document.body) return;
+
+    const btn = document.createElement("button");
+    btn.id = "jobpilot-wd-fab";
+    btn.type = "button";
+    btn.textContent = "JobPilot · Autofill";
+    btn.style.cssText = [
+      "position:fixed",
+      "right:16px",
+      "bottom:16px",
+      "z-index:2147483647",
+      "padding:10px 16px",
+      "border:none",
+      "border-radius:999px",
+      "background:linear-gradient(135deg,#6366f1 0%,#4f46e5 100%)",
+      "color:#fff",
+      "font:600 13px/1 system-ui,-apple-system,sans-serif",
+      "box-shadow:0 6px 20px rgba(79,70,229,0.45)",
+      "cursor:pointer",
+      "touch-action:manipulation",
+      "transition:transform .15s ease,opacity .15s ease",
+    ].join(";");
+
+    let busy = false;
+    btn.addEventListener("click", () => {
+      if (busy) return;
+      busy = true;
+      btn.textContent = "Filling...";
+      btn.style.opacity = "0.85";
+
+      try {
+        chrome.runtime.sendMessage({ action: "autofillCurrentTab" }, (resp) => {
+          const err = chrome.runtime.lastError?.message || resp?.error;
+          if (err) {
+            btn.textContent =
+              err === "not_authenticated" ? "Sign in in JobPilot" : "Fill failed";
+            btn.style.background = "#dc2626";
+          } else {
+            const count = typeof resp?.filled === "number" ? resp.filled : 0;
+            btn.textContent = `Filled ${count}`;
+            btn.style.background = "#059669";
+          }
+          setTimeout(() => {
+            btn.textContent = "JobPilot · Autofill";
+            btn.style.background =
+              "linear-gradient(135deg,#6366f1 0%,#4f46e5 100%)";
+            btn.style.opacity = "1";
+            busy = false;
+          }, 2200);
+        });
+      } catch {
+        btn.textContent = "Reload tab";
+        btn.style.background = "#dc2626";
+        busy = false;
+      }
+    });
+
+    document.body.appendChild(btn);
+  }
+
+  try {
+    if (document.body) {
+      mountWorkdayFloatingButton();
+    } else {
+      document.addEventListener("DOMContentLoaded", mountWorkdayFloatingButton, {
+        once: true,
+      });
+    }
+  } catch {
+    /* ignore */
   }
 }
 

@@ -127,7 +127,8 @@ function shouldUseAI(field, labelText) {
     /\burl\b/i,
     /\bphone\b/i,
     /\bemail\b/i,
-    /\bname\b/i,
+    /^(?:first|last|full|middle|legal|company|user)?\s*name\s*:?\s*$/i,
+    /\byour\s+(?:full\s+|first\s+|last\s+)?name\b/i,
   ];
   if (simpleBlock.some((re) => re.test(lower))) return false;
 
@@ -176,6 +177,7 @@ async function _apiGenerateAnswer(payload) {
     body: JSON.stringify(payload),
   });
   const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data?.success === false) return "";
   return data?.answer || "";
 }
 
@@ -246,25 +248,20 @@ async function fillLongAnswerWithAI(field, labelText, resumeData, jobContext, ho
       answer = "";
     }
 
-    if (!answer) answer = "Looking forward to discussing this in detail.";
-
-    // Human-ish typing (very light): set progressively for textareas.
-    if (typeof setNativeValue === "function") {
-      try {
-        field.focus?.();
-      } catch {
-        /* ignore */
-      }
-      if (String(field.tagName || "").toUpperCase() === "TEXTAREA" && answer.length <= 900) {
-        let cur = "";
-        for (const ch of answer) {
-          cur += ch;
-          setNativeValue(field, cur);
-          await _delay(12 + Math.floor(Math.random() * 18));
+    if (!answer) {
+      if (hooks && typeof hooks.onSkip === "function") {
+        try {
+          hooks.onSkip({ kind: "ai", field, label, reason: "ai_empty_or_failed" });
+        } catch {
+          /* ignore */
         }
-      } else {
-        setNativeValue(field, answer);
       }
+      return false;
+    }
+
+    // Set value instantly — avoids 20s+ typing loops timing out Workday autofill.
+    if (typeof setNativeValue === "function") {
+      setNativeValue(field, answer);
     } else {
       field.value = answer;
       field.dispatchEvent(new Event("input", { bubbles: true }));
@@ -376,7 +373,6 @@ const FIELD_MAP = [
   {
     patterns: [/notice\s*period/i, /serving\s*notice/i, /how\s*soon\s*can\s*you\s*start/i],
     key: "noticePeriod",
-    fallback: "30",
   },
   {
     patterns: [
@@ -394,6 +390,26 @@ const FIELD_MAP = [
     key: "currentTitle",
   },
   {
+    patterns: [/address\s*line\s*1/i, /street\s*address/i, /^address$/i],
+    key: "addressLine1",
+  },
+  {
+    patterns: [/address\s*line\s*2/i, /apartment|suite|unit/i],
+    key: "addressLine2",
+  },
+  {
+    patterns: [/postal\s*code|zip\s*code|pin\s*code|pincode|\bzip\b/i],
+    key: "postalCode",
+  },
+  {
+    patterns: [/\bstate\b|province|\bregion\b/i],
+    key: "region",
+  },
+  {
+    patterns: [/\bcountry\b/i],
+    key: "country",
+  },
+  {
     patterns: [
       /\bcity\b/i,
       /\blocation\b/i,
@@ -403,23 +419,32 @@ const FIELD_MAP = [
       /where\s+are\s+you\s+(?:currently\s+)?located/i,
       /city\s*(?:of\s+)?residence/i,
       /place\s+of\s+residence/i,
-      /address/i,
     ],
-    key: "location",
+    key: "city",
   },
   {
     patterns: [/linkedin\s*(?:url|profile|link)?/i],
     key: "linkedinUrl",
   },
   {
-    patterns: [/\bgender\b/i],
-    key: "gender",
-    fallback: "Male",
+    patterns: [/github\s*(?:url|profile|link)?/i],
+    key: "githubUrl",
   },
   {
-    patterns: [/\bgpa\b|cgpa|percentage/i, /score/i],
+    patterns: [/leetcode\s*(?:url|profile|link)?/i],
+    key: "leetcodeUrl",
+  },
+  {
+    patterns: [/twitter|x\.com/i],
+    key: "twitterUrl",
+  },
+  {
+    patterns: [/\bgender\b/i],
+    key: "gender",
+  },
+  {
+    patterns: [/\bgpa\b|cgpa|percentage/i, /grade\s*average/i],
     key: "gpa",
-    fallback: "3.5",
   },
   {
     patterns: [/portfolio|personal\s*(?:site|website|url)/i, /website/i],
@@ -436,17 +461,42 @@ function resolveValue(key, resumeData, fallback) {
   const derivedLastName =
     nameParts.length > 1 ? nameParts[nameParts.length - 1] : "";
 
+  const splitLocation = String(resumeData.location || "")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const derivedCity =
+    resumeData.address?.city || splitLocation[0] || "";
+  const derivedCountry =
+    resumeData.address?.country ||
+    (splitLocation.length > 1 ? splitLocation[splitLocation.length - 1] : "");
+
   const directMap = {
     name: resumeData.name,
-    firstName: derivedFirstName,
-    lastName: derivedLastName,
+    firstName: resumeData.firstName || derivedFirstName,
+    lastName: resumeData.lastName || derivedLastName,
     email: resumeData.email,
     phone: resumeData.phone,
     currentCtc: resumeData.currentCtc,
     expectedSalary: resumeData.expectedSalary,
     location: resumeData.location,
+    addressLine1: resumeData.address?.line1,
+    addressLine2: resumeData.address?.line2,
+    city: derivedCity,
+    region: resumeData.address?.region,
+    country: derivedCountry,
+    postalCode: resumeData.address?.postalCode,
     linkedinUrl: resumeData.linkedinUrl,
-    portfolioUrl: resumeData.portfolioUrl || resumeData.resumeUrl,
+    githubUrl: resumeData.socials?.githubUrl || resumeData.githubUrl,
+    leetcodeUrl: resumeData.socials?.leetcodeUrl || resumeData.leetcodeUrl,
+    twitterUrl: resumeData.socials?.twitterUrl || resumeData.twitterUrl,
+    portfolioUrl:
+      resumeData.socials?.portfolioUrl ||
+      resumeData.portfolioUrl ||
+      resumeData.resumeUrl,
+    noticePeriod: resumeData.noticePeriod,
+    gender: resumeData.eeo?.gender || resumeData.gender,
+    gpa: resumeData.education?.[0]?.gpa || resumeData.gpa,
   };
 
   if (key in directMap) return directMap[key] || fallback || null;
@@ -501,11 +551,11 @@ function resolveValue(key, resumeData, fallback) {
       return fromEntry || fallback || "";
     }
     case "noticePeriod":
-      return fallback || "30";
+      return resumeData.noticePeriod || fallback || "";
     case "gender":
-      return fallback || "";
+      return resumeData.eeo?.gender || resumeData.gender || fallback || "";
     case "gpa":
-      return fallback || "";
+      return resumeData.education?.[0]?.gpa || resumeData.gpa || fallback || "";
     default:
       return fallback || "";
   }
@@ -528,35 +578,47 @@ function matchFieldToKey(label) {
 function inferGenericTextAnswer(label, resumeData) {
   if (!label || typeof label !== "string") return null;
   const t = label.toLowerCase().trim();
+  const expYearsRaw = resumeData?.experience?.years;
   const expYears =
-    resumeData?.experience?.years != null && resumeData.experience.years !== ""
-      ? String(resumeData.experience.years)
-      : "2";
-  const ctcRaw =
-    (resumeData && (resumeData.currentCtc || resumeData.expectedSalary)) || "";
-  const ctcDigits = String(ctcRaw).replace(/[^\d.]/g, "") || "8";
+    expYearsRaw != null && expYearsRaw !== "" && Number(expYearsRaw) > 0
+      ? String(expYearsRaw)
+      : null;
+  const ctcRaw = resumeData?.currentCtc || resumeData?.expectedSalary || "";
+  const ctcDigits = String(ctcRaw).replace(/[^\d.]/g, "") || null;
 
-  if (/\bexperience\b/i.test(t)) {
+  if (/\bexperience\b/i.test(t) && expYears) {
     return { value: expYears, key: "fallback_experience" };
   }
   if (
+    ctcDigits &&
     /ctc|lpa|\blacs?\b|\blac\b|\blakh|\blakhs?|salary|compensation|package|earn|income|pay\b|remuneration|per\s+annum/i.test(
       t
     )
   ) {
     return { value: ctcDigits, key: "fallback_salary" };
   }
-  if (/notice\s*period|serving\s*notice|joining|availability/i.test(t)) {
-    return { value: "30", key: "fallback_notice" };
+  if (
+    resumeData?.noticePeriod &&
+    /notice\s*period|serving\s*notice|joining|availability/i.test(t)
+  ) {
+    return { value: String(resumeData.noticePeriod), key: "fallback_notice" };
   }
-  if (/relocate|relocation|willing\s+to\s+(?:travel|relocate|move)|travel\s+to/i.test(t)) {
-    return { value: "Yes", key: "fallback_yesno" };
+  if (
+    resumeData?.workEligibility?.willingToRelocate &&
+    /relocate|relocation/i.test(t)
+  ) {
+    return {
+      value: String(resumeData.workEligibility.willingToRelocate),
+      key: "fallback_yesno",
+    };
   }
   return null;
 }
 
 function fillTextField(field, resumeData, hooks, labelOverride) {
   if (field.value && field.value.trim() !== "") return false;
+  // Never dump short numeric/profile values into long-answer textareas.
+  if (_isLongAnswerField(field)) return false;
 
   const label =
     (typeof labelOverride === "string" && labelOverride.trim() !== ""
@@ -717,10 +779,10 @@ function fillDropdown(select, resumeData, hooks) {
       return true;
     }
 
-    const partial = options.find(
-      (o) =>
-        o.textContent.trim().toLowerCase().includes(desiredLower) ||
-        desiredLower.includes(o.textContent.trim().toLowerCase())
+    const escaped = desiredLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wordRe = new RegExp(`\\b${escaped}\\b`, "i");
+    const partial = options.find((o) =>
+      wordRe.test(o.textContent.trim().toLowerCase())
     );
     if (partial) {
       if (mapped) emitMatch(mapped.key, partial.value);
@@ -731,13 +793,7 @@ function fillDropdown(select, resumeData, hooks) {
     }
   }
 
-  if (options.length > 0) {
-    emitMatch(mapped ? mapped.key : "select_first_option", options[0].value);
-    select.value = options[0].value;
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-    emitFill(mapped ? mapped.key : "select_first_option", options[0].value);
-    return true;
-  }
+  // Never blindly pick options[0] on unknown/unmatched dropdowns.
   return false;
 }
 
@@ -817,9 +873,13 @@ function fillRadioGroup(radios, hooks) {
   if (radioArr.length === 0) return false;
 
   const checkedList = radioArr.filter((r) => r.checked);
-  const isResync = checkedList.length > 0;
-  /** Target: first unchecked option, or the already-checked input (React DOM sync). */
-  const focusRadio = isResync ? checkedList[0] : radioArr[0];
+  if (checkedList.length === 0) {
+    // Never blindly click the first radio option on an unanswered question.
+    return false;
+  }
+  const isResync = true;
+  /** Target: already-checked input (React DOM sync). */
+  const focusRadio = checkedList[0];
 
   if (hooks && typeof hooks.onMatch === "function") {
     try {
@@ -917,15 +977,19 @@ function _queryAllDeep(root, selector) {
   return Array.from(root.querySelectorAll(selector));
 }
 
-function fillAllFields(container, resumeData, hooks) {
+function fillAllFields(container, resumeData, hooks, options) {
   let filled = 0;
   const root = container || document;
+  const skipLongAnswers = Boolean(options?.skipLongAnswers);
 
   _queryAllDeep(
     root,
-    "input[type='text'], input[type='number'], input[type='tel'], input[type='email'], input:not([type]), textarea"
+    skipLongAnswers
+      ? "input[type='text'], input[type='number'], input[type='tel'], input[type='email'], input:not([type])"
+      : "input[type='text'], input[type='number'], input[type='tel'], input[type='email'], input:not([type]), textarea"
   ).forEach((f) => {
     if (f.type === "hidden" || f.type === "file") return;
+    if (skipLongAnswers && _isLongAnswerField(f)) return;
     const did = fillTextField(f, resumeData, hooks);
     if (did) {
       filled++;

@@ -65,8 +65,8 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 
-// Preflight must use the same origin rules as app.use(cors(...))
-app.options("*", cors(corsOptions));
+// Express 5 (path-to-regexp v8) rejects bare "*"; match all paths with a regex for preflight.
+app.options(/.*/, cors(corsOptions));
 
 // Routes
 app.use("/api/auth", authRoutes);

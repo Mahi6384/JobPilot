@@ -35,4 +35,10 @@ dist-ssr
 jobpilot/server/browser-data/
 server/scraper/naukri-session.json
 
+# Extension signing keys & local build artifacts
+*.pem
+*.crx
+client/public/__zip_check/
+
+
 

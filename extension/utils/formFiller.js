@@ -1,4 +1,8 @@
-function _fieldLabelForLog(el) {
+(function (root) {
+  if (root.__JOBPILOT_FORM_FILLER_INIT__) return;
+  root.__JOBPILOT_FORM_FILLER_INIT__ = true;
+
+  function _fieldLabelForLog(el) {
   if (!el) return "";
   return typeof getFieldLabel === "function"
     ? getFieldLabel(el)
@@ -949,11 +953,16 @@ function fillAllFields(container, resumeData, hooks) {
   return filled;
 }
 
-// Expose small helpers for platform scripts (LinkedIn/Workday).
-try {
-  globalThis.shouldUseAI = shouldUseAI;
-  globalThis.fillLongAnswerWithAI = fillLongAnswerWithAI;
-  globalThis.buildResumeText = buildResumeText;
-} catch {
-  /* ignore */
-}
+  // Expose helpers for platform scripts (LinkedIn/Workday/Naukri/GenericForms).
+  root.shouldUseAI = shouldUseAI;
+  root.fillLongAnswerWithAI = fillLongAnswerWithAI;
+  root.buildResumeText = buildResumeText;
+  root.matchFieldToKey = matchFieldToKey;
+  root.resolveValue = resolveValue;
+  root.inferGenericTextAnswer = inferGenericTextAnswer;
+  root.fillTextField = fillTextField;
+  root.fillDropdown = fillDropdown;
+  root.fillRadioGroup = fillRadioGroup;
+  root.nudgeRadioGroupsReact = nudgeRadioGroupsReact;
+  root.fillAllFields = fillAllFields;
+})(globalThis);

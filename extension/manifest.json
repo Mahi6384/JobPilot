@@ -2,7 +2,9 @@
   "manifest_version": 3,
   "name": "JobPilot Auto Apply",
   "version": "3.0.0",
-  "description": "Automatically apply to matched jobs on Naukri and LinkedIn with smart form filling",
+  "description": "Smart job application autofill for Workday, Naukri, LinkedIn, Greenhouse, and Lever",
+
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAti7yjqa03OzSrnznLzr9mlyUcjSKyNfnr76RAJkWI0Z/mXpgaMeU2SRs5wYz6BJVaIglDldLaw8JJH1bCpxHbQR3n967Y9z+X6E115iYbOH/KwkZ03lyhx41/xfiP70CDXUN9FcX/MeGGKA4RSKIBwBHlUzIkIhz7PIGdmTR5mfVNHwlr55lpZfBMATAomoEkbP6KAmPZcXlVWAR+e75wd7WFFUwFBeQPfXvzNy3eV98MPIYmWFHxI7Df9H9ebyVEUpwfiU7U/as1ucLLzKmDqAH8WsQw8wF65imsMq1Q4Ss1HUKo2QFSnMYvLLu21oSkewLDthn95TFCkeIkF1hSwIDAQAB",
 
   "permissions": [
     "storage",
@@ -30,6 +32,7 @@
     "*://linkedin.com/*",
     "*://*.workday.com/*",
     "*://*.myworkdayjobs.com/*",
+    "*://*.myworkdaysite.com/*",
     "https://job-boards.greenhouse.io/*",
     "https://boards.greenhouse.io/*",
     "https://jobs.lever.co/*"
@@ -89,6 +92,21 @@
       "matches": [
         "*://*.workday.com/*",
         "*://*.myworkdayjobs.com/*",
+        "*://*.myworkdaysite.com/*"
+      ],
+      "js": [
+        "utils/api.js",
+        "utils/dom.js",
+        "utils/resolveLabel.js",
+        "utils/formFiller.js",
+        "utils/panelKernel.js",
+        "utils/resumeFile.js",
+        "content-scripts/workday.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
         "https://job-boards.greenhouse.io/*",
         "https://boards.greenhouse.io/*",
         "https://jobs.lever.co/*"

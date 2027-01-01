@@ -1,7 +1,11 @@
-const API_URLS = {
-  prod: "https://jobpilot-production-3ba1.up.railway.app/api",
-  dev: "http://localhost:5000/api",
-};
+(function (root) {
+  if (root.__JOBPILOT_API_INIT__) return;
+  root.__JOBPILOT_API_INIT__ = true;
+
+  const API_URLS = {
+    prod: "https://jobpilot-production-3ba1.up.railway.app/api",
+    dev: "http://localhost:5000/api",
+  };
 
 async function apiCall(endpoint, options = {}) {
   const [cfgResult, tokenResult] = await Promise.all([
@@ -88,8 +92,18 @@ async function getResumeFileAsBase64() {
   };
 }
 
-async function getCurrentApiBase() {
-  const result = await chrome.storage.local.get("jpConfig");
-  const mode = result.jpConfig?.apiMode || "prod";
-  return API_URLS[mode] || API_URLS.prod;
-}
+  async function getCurrentApiBase() {
+    const result = await chrome.storage.local.get("jpConfig");
+    const mode = result.jpConfig?.apiMode || "prod";
+    return API_URLS[mode] || API_URLS.prod;
+  }
+
+  root.API_URLS = API_URLS;
+  root.apiCall = apiCall;
+  root.getQueuedApplications = getQueuedApplications;
+  root.updateApplicationStatus = updateApplicationStatus;
+  root.getResumeDataFromApi = getResumeDataFromApi;
+  root.arrayBufferToBase64 = arrayBufferToBase64;
+  root.getResumeFileAsBase64 = getResumeFileAsBase64;
+  root.getCurrentApiBase = getCurrentApiBase;
+})(globalThis);

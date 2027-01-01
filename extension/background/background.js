@@ -159,7 +159,7 @@ async function handleAutofillCurrentTab() {
     return { error: "no_resume_data" };
   }
 
-  const isWorkday = /(\.|^)workday\.com|(\.|^)myworkdayjobs\.com/i.test(url);
+  const isWorkday = /(\.|^)workday\.com|(\.|^)myworkdayjobs\.com|(\.|^)myworkdaysite\.com/i.test(url);
 
   // Inject shared fillers. For Workday we inject into all frames since forms
   // often live inside iframes.
@@ -189,21 +189,46 @@ async function handleAutofillCurrentTab() {
   // - click Add Experience/Education
   // - fill listbox dropdown questions
   // - fill AI long answers safely
+  // Target the top frame first to avoid the chrome.tabs.sendMessage race where
+  // an empty iframe replies before the real form frame.
   if (isWorkday) {
+    const payload = {
+      action: "applyToJob",
+      resumeData: state.resumeData,
+      resumeAttachment,
+      jobContext: null,
+      mode: "oneShot",
+    };
+
     try {
-      const resp = await sendMessageWithTimeout(
-        tabId,
-        {
-          action: "applyToJob",
-          resumeData: state.resumeData,
-          resumeAttachment,
-          jobContext: null,
-          mode: "oneShot",
-        },
-        45000
-      );
+      let resp = await sendMessageToFrameWithTimeout(tabId, 0, payload, 45000);
       if (resp?.error) return { error: resp.error };
-      return { ok: true, filled: resp?.filled ?? 0, mode: "workday_oneShot" };
+      let totalFilled = resp?.filled ?? 0;
+
+      // Only probe subframes if the top frame had no fields to fill.
+      if (totalFilled === 0) {
+        try {
+          const frameResults = await chrome.scripting.executeScript({
+            target: { tabId, allFrames: true },
+            func: () => window !== window.top && !!document.querySelector("input, textarea, select, [data-automation-id]"),
+          });
+          const candidateFrameIds = (frameResults || [])
+            .filter((r) => r.result === true && r.frameId !== 0)
+            .map((r) => r.frameId);
+          for (const frameId of candidateFrameIds) {
+            try {
+              const subResp = await sendMessageToFrameWithTimeout(tabId, frameId, payload, 30000);
+              if (subResp?.filled) totalFilled += subResp.filled;
+            } catch {
+              /* ignore unreachable subframe */
+            }
+          }
+        } catch {
+          /* ignore frame enumeration errors */
+        }
+      }
+
+      return { ok: true, filled: totalFilled, mode: "workday_oneShot" };
     } catch (e) {
       return { error: e?.message || "workday_autofill_failed" };
     }
@@ -294,28 +319,53 @@ async function handleGoogleLogout() {
   const tokenResult = await chrome.storage.local.get("googleAccessToken");
   const accessToken = tokenResult.googleAccessToken;
   if (accessToken) {
-    await new Promise((resolve) =>
-      chrome.identity.removeCachedAuthToken({ token: accessToken }, resolve)
-    );
+    if (typeof chrome.identity?.removeCachedAuthToken === "function") {
+      await new Promise((resolve) =>
+        chrome.identity.removeCachedAuthToken({ token: accessToken }, resolve)
+      );
+    }
     await chrome.storage.local.remove("googleAccessToken");
   }
   return { ok: true };
 }
 
 async function getGoogleAccessTokenInteractive() {
+  if (typeof chrome.identity?.getAuthToken !== "function") {
+    throw new Error(
+      "Google sign-in via chrome.identity is not supported in this browser. Please sign in with email and password."
+    );
+  }
+
   const cached = await chrome.storage.local.get("googleAccessToken");
   if (cached.googleAccessToken) return cached.googleAccessToken;
 
   const token = await new Promise((resolve, reject) => {
-    chrome.identity.getAuthToken({ interactive: true }, (t) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else if (!t) {
-        reject(new Error("No Google token returned"));
-      } else {
-        resolve(t);
-      }
-    });
+    try {
+      chrome.identity.getAuthToken({ interactive: true }, (t) => {
+        if (chrome.runtime.lastError) {
+          const msg = chrome.runtime.lastError.message || "Google sign-in failed";
+          if (/not supported|unsupported|not implemented|disabled/i.test(msg)) {
+            reject(
+              new Error(
+                "Google sign-in is not supported in this browser. Please sign in with email and password."
+              )
+            );
+          } else {
+            reject(new Error(msg));
+          }
+        } else if (!t) {
+          reject(new Error("No Google token returned"));
+        } else {
+          resolve(t);
+        }
+      });
+    } catch (e) {
+      reject(
+        new Error(
+          "Google sign-in is not supported in this browser. Please sign in with email and password."
+        )
+      );
+    }
   });
 
   await chrome.storage.local.set({ googleAccessToken: token });
@@ -474,7 +524,7 @@ async function processOneJob(application, jobUrl, platform, log) {
 
     const isNaukri = /naukri\.com/i.test(jobUrl);
     const isLinkedIn = /linkedin\.com/i.test(jobUrl);
-    const isWorkday = /(\.|^)workday\.com|(\.|^)myworkdayjobs\.com/i.test(jobUrl);
+    const isWorkday = /(\.|^)workday\.com|(\.|^)myworkdayjobs\.com|(\.|^)myworkdaysite\.com/i.test(jobUrl);
     const isGreenhouse = /(job-boards\.greenhouse\.io|boards\.greenhouse\.io)/i.test(jobUrl);
     const isLever = /jobs\.lever\.co/i.test(jobUrl);
 
@@ -1099,6 +1149,24 @@ async function injectNaukriScriptStack(tabId) {
 }
 
 // ── Messaging ────────────────────────────────────────────────────────────────
+
+function sendMessageToFrameWithTimeout(tabId, frameId, message, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Content script timeout")),
+      timeoutMs
+    );
+
+    chrome.tabs.sendMessage(tabId, message, { frameId }, (response) => {
+      clearTimeout(timer);
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else {
+        resolve(response);
+      }
+    });
+  });
+}
 
 function sendMessageWithTimeout(tabId, message, timeoutMs) {
   return new Promise((resolve, reject) => {

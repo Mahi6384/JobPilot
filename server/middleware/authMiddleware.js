@@ -10,7 +10,12 @@ const authenticate = async (req, res, next) => {
       return res.status(401).json({ message: "Authentication required" });
     }
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || "your-secret-key");
+    if (!process.env.JWT_SECRET) {
+      logger.error("JWT_SECRET environment variable is not configured");
+      return res.status(500).json({ message: "Server auth configuration error" });
+    }
+
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
     const user = await User.findById(decoded.userId);
 
     if (!user) {

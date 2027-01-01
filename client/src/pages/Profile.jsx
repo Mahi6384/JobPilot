@@ -17,7 +17,7 @@ const API_BASE =
   import.meta.env.VITE_API_URL ||
   (import.meta.env.MODE === "development"
     ? "http://localhost:5000"
-    : "https://jobpilot-production-3ba1.up.railway.app");
+    : "https://jobpilot-ttje.onrender.com");
 
 /** Coerce API payload so validation and inputs see stable array shapes. */
 function normalizeProfileFromApi(profile) {

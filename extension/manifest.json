@@ -22,7 +22,7 @@
 
   "host_permissions": [
     "http://localhost:5000/*",
-    "https://jobpilot-production-3ba1.up.railway.app/*",
+    "https://jobpilot-ttje.onrender.com/*",
     "http://127.0.0.1/*",
     "*://www.naukri.com/*",
     "*://naukri.com/*",

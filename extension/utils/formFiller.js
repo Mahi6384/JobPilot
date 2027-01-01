@@ -157,7 +157,7 @@ async function _apiGenerateAnswer(payload) {
 
   // Fallback: attempt direct fetch by reading storage (still works inside content script).
   const API_URLS = {
-    prod: "https://jobpilot-production-3ba1.up.railway.app/api",
+    prod: "https://jobpilot-ttje.onrender.com/api",
     dev: "http://localhost:5000/api",
   };
   const [cfgResult, tokenResult] = await Promise.all([
